@@ -7,7 +7,7 @@
 #   1. SERVER PERSIST (end-to-end-ish): start the REAL server/http_server.py on a
 #      free port and POST BOTH shapes to /feedback - (a) a message-ONLY report and
 #      (b) a bug report with system info - and assert each lands as a timestamped
-#      JSON file under server/reports/. Assert the message-only entry has NO
+#      JSON file under an isolated temporary server/reports/. Assert the message-only entry has NO
 #      system-context fields and the bug entry DOES (build_id + log_tail). Also
 #      assert the legacy /report endpoint is UNCHANGED (still logs the REPORT line,
 #      writes nothing) - the regression guard.
@@ -35,25 +35,31 @@ SERVER="${REPO_ROOT}/server/http_server.py"
 [ -d "${RFS}" ]    || { echo "FAIL: baked rootfs tree not found at ${RFS}"; exit 1; }
 [ -f "${SERVER}" ] || { echo "FAIL: http_server.py not found at ${SERVER}"; exit 1; }
 
-TMPDIR_T="$(mktemp -d "${TMPDIR:-/tmp}/partyos-reporttest.XXXXXX")"
+TMPDIR_T="$(mktemp -d "${TMPDIR:-/tmp}/partyos-reporttest.XXXXXX")" || exit 1
 SRV_PID=""
 cleanup() {
-    [ -n "${SRV_PID}" ] && kill "${SRV_PID}" 2>/dev/null || true
+    if [ -n "${SRV_PID}" ]; then
+        kill "${SRV_PID}" 2>/dev/null || true
+        wait "${SRV_PID}" 2>/dev/null || true
+    fi
     rm -rf "${TMPDIR_T}"
-    # remove only the report files this test created (the dir is gitignored anyway).
-    rm -rf "${REPO_ROOT}/server/reports" 2>/dev/null || true
 }
 trap cleanup EXIT
 
 # ============================================================================
 echo "================ 1. server /feedback persists a report ========"
 # ----------------------------------------------------------------------------
-# A clean reports dir so we count only what this run writes.
-rm -rf "${REPO_ROOT}/server/reports" 2>/dev/null || true
+# The server derives its reports directory and docroot from __file__. Copy the
+# real implementation into a disposable tree so neither writes nor cleanup can
+# touch player reports in the checkout. Fail before launch if staging fails.
+TEST_SERVER_DIR="${TMPDIR_T}/server"
+mkdir -p "${TEST_SERVER_DIR}" || exit 1
+cp "${SERVER}" "${TEST_SERVER_DIR}/http_server.py" || exit 1
+rdir="${TEST_SERVER_DIR}/reports"
 
 # pick a free-ish high port and start the REAL server.
 PORT=$(( (RANDOM % 2000) + 18080 ))
-python3 -u "${SERVER}" "${PORT}" 127.0.0.1 >"${TMPDIR_T}/srv.log" 2>&1 &
+PARTYOS_NO_HTTPS=1 python3 -u "${TEST_SERVER_DIR}/http_server.py" "${PORT}" 127.0.0.1 >"${TMPDIR_T}/srv.log" 2>&1 &
 SRV_PID=$!
 
 # wait for the listener (bounded: ~5s) - poll /report which always 200s.
@@ -67,7 +73,6 @@ done
 assert_true "$([ "${up}" = 1 ]; echo $?)" "http_server.py came up on 127.0.0.1:${PORT}"
 
 if [ "${up}" = 1 ]; then
-    rdir="${REPO_ROOT}/server/reports"
 
     # 1a. POST a MESSAGE-ONLY report (checkbox UNticked): nick + message, NO context.
     msg_body='{"schema":"partyos-report-2","nick":"speedrunner","message":"the snacks ran out","is_bug":false}'
@@ -116,7 +121,9 @@ if [ "${up}" = 1 ]; then
     assert_contains "$(cat "${TMPDIR_T}/srv.log" 2>/dev/null)" "REPORT step=7 status=ok" "/report still emits the greppable REPORT marker"
     assert_contains "$(cat "${TMPDIR_T}/srv.log" 2>/dev/null)" "FEEDBACK saved=" "/feedback emits its own greppable FEEDBACK marker"
 fi
-kill "${SRV_PID}" 2>/dev/null || true; SRV_PID=""
+kill "${SRV_PID}" 2>/dev/null || true
+wait "${SRV_PID}" 2>/dev/null || true
+SRV_PID=""
 
 # ============================================================================
 echo
